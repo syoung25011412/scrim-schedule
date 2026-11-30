@@ -276,6 +276,16 @@ button.btn[disabled]{opacity:.4;cursor:not-allowed}
 
   <section class="panel" id="p-setup" hidden>
     <div class="card">
+      <h3>공유 서버</h3>
+      <p class="hint">Firebase Realtime Database 주소를 넣으면 <b>모두의 입력이 실시간으로 합쳐집니다.</b> 비어 있으면 각자 브라우저에만 저장되고 코드로 취합해야 합니다.</p>
+      <div class="row" style="margin-top:12px">
+        <div class="fld" style="flex:1 1 330px"><label for="fbUrl">Realtime Database URL</label><input id="fbUrl" type="text" spellcheck="false" placeholder="https://이름-default-rtdb.firebaseio.com"></div>
+        <button class="btn pri" id="fbSave">연결</button>
+        <button class="btn" id="fbClear">해제</button>
+      </div>
+      <div class="statusbar"><span id="fbState" class="chip"></span></div>
+    </div>
+    <div class="card">
       <h3>코드 취합 (운영자)</h3>
       <p class="hint">참가자가 보내준 코드를 붙여넣고 적용하세요. 여러 개를 한 번에 넣어도 됩니다.</p>
       <textarea id="codeIn" rows="5" placeholder="MZS1:..." style="margin-top:11px"></textarea>
@@ -317,7 +327,8 @@ var DEF={start:"2026-11-30",days:14};
 var period={start:DEF.start,days:DEF.days};
 var teamNames=[]; for(var i=0;i<NT;i++) teamNames.push((i+1)+"팀");
 var players={}, my={team:1,pos:"top"}, local={}, myName="";
-var db=null, canWrite=null, view="input";
+var FB_DEFAULT="";   /* Firebase Realtime Database URL — 여기에 넣으면 모든 방문자가 자동 연결됩니다 */
+var db=null, canWrite=null, view="input", mode="local";
 var dirty=false, saving=false, saveTimer=null, loaded=false, loadTimer=null;
 var dragging=false, dragVal=false;
 var TODAY=new Date().toISOString().slice(0,10);
@@ -358,6 +369,92 @@ function loadLocal(){
     if(o&&Object.prototype.toString.call(o.teamNames)==="[object Array]"&&o.teamNames.length===NT)teamNames=o.teamNames;
     if(o&&o.period&&/^\d{4}-\d{2}-\d{2}$/.test(o.period.start)&&o.period.days>=1&&o.period.days<=28)period={start:o.period.start,days:Number(o.period.days)};
   }catch(e){}
+}
+
+/* ---------- shared server (Firebase Realtime Database, REST + SSE) ---------- */
+function fbBase(){
+  var u=FB_DEFAULT;
+  try{var o=localStorage.getItem("mzs.fb"); if(o)u=o}catch(e){}
+  return String(u||"").trim().replace(/\/+$/,"");
+}
+function fbPut(path,val){
+  return fetch(fbBase()+"/"+path+".json",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(val)})
+    .then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json() });
+}
+function fbGetAll(){
+  return fetch(fbBase()+"/.json",{cache:"no-store"}).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json() });
+}
+function applyRoot(root){
+  root=root||{};
+  var src=root.players||{},next={},k;
+  for(k in src){
+    if(!Object.prototype.hasOwnProperty.call(src,k))continue;
+    var b=src[k]||{};
+    next[k]={team:Number(b.team)||0,pos:b.pos||"",name:b.name||"",slots:(b.slots&&typeof b.slots==="object")?b.slots:{},updated:b.updated||""};
+  }
+  players=next;
+  var cfg=root.config||{};
+  if(cfg.period&&/^\d{4}-\d{2}-\d{2}$/.test(cfg.period.start)&&cfg.period.days>=1&&cfg.period.days<=28){
+    period={start:cfg.period.start,days:Number(cfg.period.days)};
+    $("#pStart").value=period.start; $("#pDays").value=period.days;
+  }
+  if(cfg.teams&&Object.prototype.toString.call(cfg.teams.names)==="[object Array]"&&cfg.teams.names.length===NT){
+    teamNames=cfg.teams.names.map(function(x,i){return (String(x||"").trim()||((i+1)+"팀")).slice(0,18)});
+  }
+  if(!dirty&&!saving){
+    var p=players[myId()];
+    local=p&&p.slots?JSON.parse(JSON.stringify(p.slots)):{};
+    myName=p&&p.name?String(p.name):"";
+    if(document.activeElement!==$("#myName"))$("#myName").value=myName;
+  }
+  render();
+}
+function fbStream(){
+  if(typeof EventSource==="undefined"){ setInterval(function(){fbGetAll().then(applyRoot,function(){})},15000); return }
+  var es;
+  try{ es=new EventSource(fbBase()+"/.json") }
+  catch(e){ setInterval(function(){fbGetAll().then(applyRoot,function(){})},15000); return }
+  function onEvt(e){
+    var d=null; try{d=JSON.parse(e.data)}catch(x){return}
+    if(!d)return;
+    if(d.path==="/"&&d.data&&typeof d.data==="object") applyRoot(d.data);
+    else fbGetAll().then(applyRoot,function(){});
+  }
+  es.addEventListener("put",onEvt);
+  es.addEventListener("patch",onEvt);
+  es.addEventListener("open",function(){conn("ok","공유 서버 연결됨 — 모두 함께 수정")});
+  es.onerror=function(){ conn("warn","공유 서버 재연결 중…") };
+}
+function startFb(){
+  mode="fb";
+  conn("","공유 서버 연결 중…");
+  $("#codeHint").innerHTML="공유 서버에 자동 저장되므로 <b>코드 전달은 필요 없습니다.</b> 서버가 끊겼을 때 백업용으로만 쓰세요.";
+  fbGetAll().then(function(root){
+    applyRoot(root); conn("ok","공유 서버 연결됨 — 모두 함께 수정"); fbStream();
+  },function(){
+    mode="local";
+    conn("warn","공유 서버에 연결 실패 — 내 브라우저에만 저장");
+    $("#codeHint").innerHTML="서버에 닿지 못했습니다. 입력은 이 브라우저에만 저장되니, 아래 코드를 복사해 운영자에게 보내주세요.";
+  });
+}
+function saveDoc(id,doc){
+  if(mode==="claude") return db.doc("players/"+id).set(doc);
+  if(mode==="fb") return fbPut("players/"+id,doc);
+  players[id]=doc; persistLocal(); return Promise.resolve();
+}
+function saveConfig(k,v){
+  if(mode==="claude") return db.doc("config/"+k).set(v).then(null,function(){conn("warn","설정 저장 실패 (권한) — 화면에만 적용")});
+  if(mode==="fb") return fbPut("config/"+k,v).then(null,function(){conn("warn","설정 저장 실패 — 화면에만 적용")});
+  persistLocal(); return Promise.resolve();
+}
+function renderFbState(){
+  var el=$("#fbState"); if(!el)return;
+  var b=fbBase();
+  if(mode==="claude"){ el.className="chip ok"; el.innerHTML='<span class="dot"></span>Claude 공유 저장 사용 중 (이 링크 전용)'; }
+  else if(mode==="fb"){ el.className="chip ok"; el.innerHTML='<span class="dot"></span>공유 서버 연결됨 — 모두의 입력이 합쳐집니다'; }
+  else if(b){ el.className="chip warn"; el.innerHTML='<span class="dot"></span>주소는 있으나 연결 실패 — 주소를 확인하세요'; }
+  else { el.className="chip warn"; el.innerHTML='<span class="dot"></span>미연결 — 각자 브라우저에만 저장됩니다'; }
+  if(document.activeElement!==$("#fbUrl")) $("#fbUrl").value=b;
 }
 
 /* ---------- timeline math ---------- */
@@ -576,6 +673,7 @@ function render(){
   if(view==="input") renderInputGrid();
   else if(view==="agg") renderAgg();
   else if(view==="roster") renderRoster();
+  renderFbState();
   var w=$("#whoChip"),p=players[myId()];
   w.textContent=teamLabel(my.team)+" · "+posKo(my.pos)+(p?" · 저장됨":" · 아직 없음");
   w.className="chip"+(p?" ok":"");
@@ -587,17 +685,24 @@ function markDirty(){dirty=true;setSaveState("저장 대기…");clearTimeout(sa
 function myDoc(){return {team:my.team,pos:my.pos,name:myName,slots:JSON.parse(JSON.stringify(local)),updated:new Date().toISOString()}}
 function flush(){
   if(saving||!dirty)return;
-  if(!db){
-    dirty=false; players[myId()]=myDoc(); persistLocal();
+  var doc=myDoc();
+  if(mode==="local"){
+    dirty=false; players[myId()]=doc; persistLocal();
     setSaveState("이 브라우저에 저장됨 — 코드로 보내세요"); render(); return;
   }
   saving=true;dirty=false;setSaveState("저장 중…");
-  db.doc("players/"+myId()).set(myDoc()).then(function(){
-    saving=false;canWrite=true;setSaveState("저장 완료");conn("ok","공유 저장 켜짐");if(dirty)flush();
+  saveDoc(myId(),doc).then(function(){
+    saving=false;canWrite=true;setSaveState("저장 완료");
+    players[myId()]=doc;
+    if(mode==="claude")conn("ok","공유 저장 켜짐");
+    renderStats();
+    if(dirty)flush();
   },function(){
     saving=false;canWrite=false;
-    players[myId()]=myDoc();persistLocal();
-    setSaveState("저장 권한 없음 — 코드로 보내세요");conn("warn","읽기 전용 — 코드 전달 필요");render();
+    players[myId()]=doc;persistLocal();
+    if(mode==="fb"){setSaveState("서버 저장 실패 — 브라우저에만 저장됨");conn("warn","공유 서버 연결 불안정")}
+    else{setSaveState("저장 권한 없음 — 코드로 보내세요");conn("warn","읽기 전용 — 코드 전달 필요")}
+    render();
   });
 }
 function conn(kind,txt){var c=$("#connChip");c.className="chip"+(kind==="ok"?" ok":kind==="warn"?" warn":"");c.innerHTML='<span class="dot"></span>'+escapeHtml(txt)}
@@ -672,8 +777,8 @@ function buildCsv(){
 
 /* ---------- apply codes ---------- */
 function writeEntry(e,onDone){
-  if(db) db.doc("players/"+pid(e.team,e.pos)).set({team:e.team,pos:e.pos,name:e.name,slots:e.slots,updated:new Date().toISOString()}).then(function(){onDone(true)},function(){onDone(false)});
-  else { players[pid(e.team,e.pos)]={team:e.team,pos:e.pos,name:e.name,slots:e.slots,updated:new Date().toISOString()}; onDone(true) }
+  var id=pid(e.team,e.pos),doc={team:e.team,pos:e.pos,name:e.name,slots:e.slots,updated:new Date().toISOString()};
+  saveDoc(id,doc).then(function(){players[id]=doc;onDone(true)},function(){onDone(false)});
 }
 function applyCodes(){
   var raw=$("#codeIn").value, toks=raw.split(/\s+/), list=[], i, bak=null;
@@ -686,7 +791,7 @@ function applyCodes(){
   var okN=0,bad=0,pending=list.length;
   $("#codeMsg").textContent="적용 중…";
   function done(){
-    if(!db)persistLocal();
+    if(mode==="local")persistLocal();
     $("#codeMsg").textContent=okN+"건 적용"+(bad?" · "+bad+"건 실패":"");
     if(okN)$("#codeIn").value="";
     render();
@@ -754,21 +859,29 @@ function bind(){
   $("#bakMake").addEventListener("click",function(){$("#csvOut").value=makeBackup();$("#csvCopy").disabled=false});
   $("#csvCopy").addEventListener("click",function(){copyFrom($("#csvOut"),this)});
   $("#codeApply").addEventListener("click",applyCodes);
+  $("#fbSave").addEventListener("click",function(){
+    var u=($("#fbUrl").value||"").trim().replace(/\/+$/,"");
+    if(u&&!/^https:\/\/[A-Za-z0-9.-]+$/.test(u)){conn("warn","주소 형식이 올바르지 않습니다");return}
+    try{ if(u)localStorage.setItem("mzs.fb",u); else localStorage.removeItem("mzs.fb") }catch(e){}
+    location.reload();
+  });
+  $("#fbClear").addEventListener("click",function(){
+    try{localStorage.removeItem("mzs.fb")}catch(e){}
+    location.reload();
+  });
 
   $("#pSave").addEventListener("click",function(){
     var s=$("#pStart").value,d=Number($("#pDays").value);
     if(!/^\d{4}-\d{2}-\d{2}$/.test(s)||!(d>=1&&d<=28)){conn("warn","시작일과 1~28 사이 일수를 넣어주세요");return}
     period={start:s,days:d};
-    if(db) db.doc("config/period").set({start:s,days:d}).then(null,function(){conn("warn","기간 저장 실패 (권한) — 화면에만 적용")});
-    else persistLocal();
+    saveConfig("period",{start:s,days:d});
     render();
   });
   $("#tSave").addEventListener("click",function(){
     var ins=document.querySelectorAll("[data-tn]"),names=[],j;
     for(j=0;j<ins.length;j++) names.push((ins[j].value||"").trim().slice(0,18)||((j+1)+"팀"));
     teamNames=names;
-    if(db) db.doc("config/teams").set({names:names}).then(null,function(){conn("warn","팀 이름 저장 실패 (권한) — 화면에만 적용")});
-    else persistLocal();
+    saveConfig("teams",{names:names});
     render();
   });
 }
@@ -803,8 +916,13 @@ function boot(){
   bind(); render();
 
   if(!window.claude||!window.claude.use){
-    conn("","파일 모드 — 내 브라우저에 저장");
-    $("#codeHint").innerHTML="이 파일은 각자 자기 브라우저에만 저장됩니다. 입력을 마쳤으면 아래 코드를 복사해 단톡방에 올리고, 운영자가 <b>설정 · 취합</b> 탭에 붙여넣으면 전체가 합쳐집니다.";
+    if(fbBase()) startFb();
+    else{
+      mode="local";
+      conn("","파일 모드 — 내 브라우저에 저장");
+      $("#codeHint").innerHTML="이 파일은 각자 자기 브라우저에만 저장됩니다. 입력을 마쳤으면 아래 코드를 복사해 단톡방에 올리고, 운영자가 <b>설정 · 취합</b> 탭에 붙여넣으면 전체가 합쳐집니다.";
+      renderFbState();
+    }
     return;
   }
   conn("","불러오는 중…");
@@ -812,8 +930,8 @@ function boot(){
     .then(function(w){ if(w===false){canWrite=false;conn("warn","읽기 전용 — 코드 전달 필요")} },function(){});
 
   window.claude.use("db").then(function(d){
-    if(!d){conn("","파일 모드 — 내 브라우저에 저장");return}
-    db=d;
+    if(!d){ if(fbBase())startFb(); else {mode="local";conn("","파일 모드 — 내 브라우저에 저장");renderFbState()} return }
+    db=d; mode="claude";
     loadTimer=setTimeout(function(){if(!loaded)conn("warn","데이터를 아직 못 받았습니다 (오래된 값일 수 있음)")},10000);
     d.collection("players").onSnapshot(function(snap){
       loaded=true;clearTimeout(loadTimer);
@@ -842,7 +960,7 @@ function boot(){
         teamNames=b.names.map(function(x,i){return (String(x||"").trim()||((i+1)+"팀")).slice(0,18)});render();
       }
     },function(){});
-  },function(){conn("","파일 모드 — 내 브라우저에 저장")});
+  },function(){ if(fbBase())startFb(); else {mode="local";conn("","파일 모드 — 내 브라우저에 저장");renderFbState()} });
 }
 boot();
 })();
